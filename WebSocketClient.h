@@ -2,41 +2,32 @@
 #define WEBSOCKETCLIENT_H
 
 #include <WiFiClient.h>
+#include <memory>
 
 class WebSocketClient {
 public:
-
 	WebSocketClient(bool secure = false);
-
+	// The caller owns the transport and must keep it alive for this client's lifetime.
+	explicit WebSocketClient(WiFiClient& transport);
 	~WebSocketClient();
 
 	bool connect(String host, String path, int port);
-
 	bool isConnected();
-
 	void disconnect();
-
 	void send(const String& str);
-
 	bool getMessage(String& message);
-
 	void setAuthorizationHeader(String header);
 
 private:
-	int timedRead();
+	bool handshake(const String& host, const String& path, int port);
+	int timedRead(unsigned long start);
+	bool sendFrame(uint8_t opcode, const String& payload);
+	void stop();
 
-    void write(uint8_t data);
-    
-    void write(const char *str);
-
-	String generateKey();
-
+	std::unique_ptr<WiFiClient> ownedClient;
 	WiFiClient *client;
-
-	String authorizationHeader = "";
-
-    bool websocketEstablished = false;
-
+	String authorizationHeader;
+	bool websocketEstablished = false;
 };
 
-#endif //WEBSOCKETCLIENT_H
+#endif // WEBSOCKETCLIENT_H

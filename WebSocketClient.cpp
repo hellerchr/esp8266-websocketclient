@@ -1,234 +1,241 @@
-//#define DEBUG
-
 #include "WebSocketClient.h"
 #include <WiFiClientSecure.h>
-
-#define WS_FIN            0x80
-#define WS_OPCODE_TEXT    0x01
-#define WS_OPCODE_BINARY  0x02
-
-#define WS_MASK           0x80
-#define WS_SIZE16         126
-
-#ifdef DEBUG
-#define DEBUG_WS Serial.println
+#include <base64.h>
+#ifdef ESP32
+#include <mbedtls/md.h>
+#include <esp_system.h>
 #else
-#define DEBUG_WS(MSG)
+#include <Hash.h>
 #endif
 
-WebSocketClient::WebSocketClient(bool secure) {
-	if (secure)
-		this->client = new WiFiClientSecure;
-	else
-		this->client = new WiFiClient;
-}
+static const uint8_t WS_TEXT = 1, WS_BINARY = 2, WS_CLOSE = 8, WS_PING = 9, WS_PONG = 10;
+static const unsigned long READ_TIMEOUT_MS = 5000;
+
+WebSocketClient::WebSocketClient(bool secure)
+	: ownedClient(secure ? new WiFiClientSecure : new WiFiClient), client(ownedClient.get()) {}
+
+WebSocketClient::WebSocketClient(WiFiClient& transport) : client(&transport) {}
 
 WebSocketClient::~WebSocketClient() {
-	delete this->client;
+	if (websocketEstablished)
+		disconnect();
 }
 
 void WebSocketClient::setAuthorizationHeader(String header) {
-	this->authorizationHeader = header;
+	authorizationHeader = header;
 }
 
-String WebSocketClient::generateKey() {
-	String key = "";
-	for (int i = 0; i < 22; ++i) {
-		int r = random(0, 3);
-		if (r == 0)
-			key += (char) random(48, 57);
-		else if (r == 1)
-			key += (char) random(65, 90);
-		else if (r == 2)
-			key += (char) random(97, 122);
+// Don't let a sketch's randomSeed() make nonces or masks predictable.
+static uint8_t randomByte() {
+#ifdef ESP32
+	return (uint8_t)esp_random();
+#else
+	return (uint8_t)secureRandom(256);
+#endif
+}
+
+static bool containsToken(const String& value, const String& token) {
+	int start = 0;
+	while (true) {
+		int end = value.indexOf(',', start);
+		String item = end < 0 ? value.substring(start) : value.substring(start, end);
+		item.trim();
+		if (item.equalsIgnoreCase(token))
+			return true;
+		if (end < 0)
+			return false;
+		start = end + 1;
 	}
-	return key;
-}
-void WebSocketClient::write(uint8_t data) {
-    if (client->connected())
-        client->write(data);
-}
-
-void WebSocketClient::write(const char *data) {
-    if (client->connected())
-        client->write(data);
 }
 
 bool WebSocketClient::connect(String host, String path, int port) {
-    if (!client->connect(host.c_str(), port))
-        return false;
+	if (websocketEstablished)
+		disconnect();
+	if (!client->connect(host.c_str(), port) || !handshake(host, path, port)) {
+		stop();
+		return false;
+	}
+	websocketEstablished = true;
+	return true;
+}
 
-	// send handshake
-	String handshake = "GET " + path + " HTTP/1.1\r\n"
-			"Host: " + host + "\r\n"
-			"Connection: Upgrade\r\n"
-			"Upgrade: websocket\r\n"
-			"Sec-WebSocket-Version: 13\r\n"
-			"Sec-WebSocket-Key: " + generateKey() + "==\r\n";
+bool WebSocketClient::handshake(const String& host, const String& path, int port) {
+	uint8_t nonce[16];
+	for (auto& byte : nonce)
+		byte = randomByte();
+	String key = base64::encode(nonce, sizeof(nonce));
+	String request = "GET " + path + " HTTP/1.1\r\n"
+		"Host: " + host + ":" + String(port) + "\r\n"
+		"Connection: Upgrade\r\n"
+		"Upgrade: websocket\r\n"
+		"Sec-WebSocket-Version: 13\r\n"
+		"Sec-WebSocket-Key: " + key + "\r\n";
+	if (authorizationHeader.length())
+		request += "Authorization: " + authorizationHeader + "\r\n";
+	request += "\r\n";
+	if (client->write((const uint8_t*)request.c_str(), request.length()) != request.length())
+		return false;
 
-	if (authorizationHeader != "")
-		handshake += "Authorization: " + authorizationHeader + "\r\n";
-
-	handshake += "\r\n";
-
-	DEBUG_WS("[WS] sending handshake");
-	DEBUG_WS(handshake);
-
-    write(handshake.c_str());
-
-	// success criteria
-	bool hasCorrectStatus = false;
-	bool isUpgrade = false;
-	bool isWebsocket = false;
-	bool hasAcceptedKey = false;
-
-	bool endOfResponse = false;
-
-	// handle response headers
-	String s;
-	while (!endOfResponse && (s = client->readStringUntil('\n')).length() > 0) {
-		DEBUG_WS("[WS][RX] " + s);
-		// HTTP Status
-		if (s.indexOf("HTTP/") != -1) {
-			auto status = s.substring(9, 12);
-			if (status == "101")
-				hasCorrectStatus = true;
-			else {
-				DEBUG_WS("[WS] wrong status: " + status);
+	key += "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+	uint8_t digest[20];
+#ifdef ESP32
+	if (mbedtls_md(mbedtls_md_info_from_type(MBEDTLS_MD_SHA1),
+			(const uint8_t*)key.c_str(), key.length(), digest) != 0)
+		return false;
+#else
+	sha1(key, digest);
+#endif
+	String expected = base64::encode(digest, sizeof(digest));
+	bool status = false, upgrade = false, websocket = false, accepted = false;
+	unsigned long start = millis();
+	String line;
+	while (true) {
+		int c = timedRead(start);
+		if (c < 0)
+			return false;
+		if (c != '\n') {
+			if (line.length() >= 1024 || !line.concat((char)c))
 				return false;
+			continue;
+		}
+		line.trim();
+		if (!status) {
+			if (line != "HTTP/1.1 101" && !line.startsWith("HTTP/1.1 101 "))
+				return false;
+			status = true;
+		} else if (!line.length()) {
+			return upgrade && websocket && accepted;
+		} else {
+			int colon = line.indexOf(':');
+			if (colon < 1)
+				return false;
+			String name = line.substring(0, colon);
+			String value = line.substring(colon + 1);
+			value.trim();
+			if (name.equalsIgnoreCase("Connection"))
+				upgrade |= containsToken(value, "upgrade");
+			else if (name.equalsIgnoreCase("Upgrade"))
+				websocket |= containsToken(value, "websocket");
+			else if (name.equalsIgnoreCase("Sec-WebSocket-Accept")) {
+				if (accepted || value != expected)
+					return false;
+				accepted = true;
 			}
 		}
-		// Headers
-		else if (s.indexOf(":") != -1) {
-			auto col = s.indexOf(":");
-			auto key = s.substring(0, col);
-			auto value = s.substring(col + 2, s.length() - 1);
-
-			if (key == "Connection" && (value == "Upgrade" || value == "upgrade"))
-				isUpgrade = true;
-
-			else if (key == "Sec-WebSocket-Accept")
-				hasAcceptedKey = true;
-
-			else if (key == "Upgrade" && value == "websocket")
-				isWebsocket = true;
-		}
-
-		else if (s == "\r")
-			endOfResponse = true;
+		line = "";
 	}
-
-	bool success = hasCorrectStatus && isUpgrade && isWebsocket && hasAcceptedKey;
-
-	if (success) {
-		DEBUG_WS("[WS] sucessfully connected");
-        this->websocketEstablished = true;
-    }
-	else {
-		DEBUG_WS("[WS] could not connect");
-        this->disconnect();
-	}
-
-	return success;
 }
 
 bool WebSocketClient::isConnected() {
-	return this->websocketEstablished && client->connected();
+	return websocketEstablished && client->connected();
+}
+
+void WebSocketClient::stop() {
+	websocketEstablished = false;
+	client->stop();
 }
 
 void WebSocketClient::disconnect() {
-	client->stop();
-    this->websocketEstablished = false;
+	if (isConnected())
+		sendFrame(WS_CLOSE, "\x03\xe8"); // 1000: normal closure
+	stop();
 }
 
 void WebSocketClient::send(const String& str) {
-	DEBUG_WS("[WS] sending: " + str);
-	if (!client->connected()) {
-		DEBUG_WS("[WS] not connected...");
-		return;
-	}
-
-	// 1. send fin and type text
-	write(WS_FIN | WS_OPCODE_TEXT);
-
-	// 2. send length
-	int size = str.length();
-	if (size > 125) {
-		write(WS_MASK | WS_SIZE16);
-		write((uint8_t) (size >> 8));
-		write((uint8_t) (size & 0xFF));
-	} else {
-		write(WS_MASK | (uint8_t) size);
-	}
-
-	// 3. send mask
-	uint8_t mask[4];
-	mask[0] = random(0, 256);
-	mask[1] = random(0, 256);
-	mask[2] = random(0, 256);
-	mask[3] = random(0, 256);
-
-	write(mask[0]);
-	write(mask[1]);
-	write(mask[2]);
-	write(mask[3]);
-
-	//4. send masked data
-	for (int i = 0; i < size; ++i) {
-		write(str[i] ^ mask[i % 4]);
-	}
+	if (isConnected() && !sendFrame(WS_TEXT, str))
+		stop();
 }
 
-int WebSocketClient::timedRead() {
-	while (!client->available()) {
-		delay(20);
+bool WebSocketClient::sendFrame(uint8_t opcode, const String& payload) {
+	size_t size = payload.length();
+	if (size > 65535)
+		return false;
+	uint8_t header[8];
+	size_t n = 0;
+	header[n++] = 0x80 | opcode; // FIN
+	if (size > 125) {
+		header[n++] = 0x80 | 126;
+		header[n++] = size >> 8;
+		header[n++] = size & 0xff;
+	} else {
+		header[n++] = 0x80 | size;
 	}
-	return client->read();
+	uint8_t *mask = header + n;
+	for (int i = 0; i < 4; ++i)
+		mask[i] = randomByte();
+	if (client->write(header, n + 4) != n + 4)
+		return false;
+	for (size_t i = 0; i < size; ++i) {
+		if (client->write((uint8_t)(payload[i] ^ mask[i % 4])) != 1)
+			return false;
+	}
+	return true;
+}
+
+int WebSocketClient::timedRead(unsigned long start) {
+	while (millis() - start < READ_TIMEOUT_MS) {
+		if (client->available())
+			return client->read();
+		if (!client->connected())
+			break;
+		delay(1);
+	}
+	return -1;
 }
 
 bool WebSocketClient::getMessage(String& message) {
-	if (!client->connected()) {	return false; }
+	if (!isConnected() || !client->available())
+		return false;
 
-	// 1. read type and fin
-	unsigned int msgtype = timedRead();
-	if (!client->connected()) {
-		DEBUG_WS("Step 1");
+	unsigned long start = millis();
+	int first = timedRead(start);
+	int length = timedRead(start);
+	int opcode = first & 0x0f;
+	// Only complete, unmasked server frames are supported.
+	if (first < 0 || (first & 0xf0) != 0x80 || length < 0 || length > 126 ||
+		(opcode >= WS_CLOSE && length > 125)) {
+		stop();
 		return false;
 	}
-
-	// 2. read length and check if masked
-	int length = timedRead();
-	bool hasMask = false;
-	if (length & WS_MASK) {
-		hasMask = true;
-		length = length & ~WS_MASK;
-	}
-
-	if (length == WS_SIZE16) {
-		length = timedRead() << 8;
-		length |= timedRead();
-	}
-
-	// 3. read mask
-	if (hasMask) {
-		uint8_t mask[4];
-		mask[0] = timedRead();
-		mask[1] = timedRead();
-		mask[2] = timedRead();
-		mask[3] = timedRead();
-
-		// 4. read message (masked)
-		message = "";
-		for (int i = 0; i < length; ++i) {
-			message += (char) (timedRead() ^ mask[i % 4]);
+	if (length == 126) {
+		int high = timedRead(start);
+		int low = timedRead(start);
+		if (high < 0 || low < 0) {
+			stop();
+			return false;
 		}
-	} else {
-		// 4. read message (unmasked)
-		message = "";
-		for (int i = 0; i < length; ++i) {
-			message += (char) timedRead();
+		length = high * 256 + low;
+	}
+
+	String payload;
+	if (length && !payload.reserve(length)) {
+		stop();
+		return false;
+	}
+	for (int i = 0; i < length; ++i) {
+		int c = timedRead(start);
+		if (c < 0 || !payload.concat((char)c)) {
+			stop();
+			return false;
 		}
 	}
-    
-    return true;
+	switch (opcode) {
+	case WS_TEXT:
+	case WS_BINARY:
+		message = std::move(payload);
+		return true;
+	case WS_PING:
+		if (!sendFrame(WS_PONG, payload))
+			stop();
+		break;
+	case WS_PONG:
+		break;
+	case WS_CLOSE:
+		sendFrame(WS_CLOSE, payload);
+		stop();
+		break;
+	default:
+		stop();
+	}
+	return false;
 }
