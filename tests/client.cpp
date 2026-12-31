@@ -6,6 +6,7 @@
 struct Server : WiFiClient {
 	bool online = false, reject = false, badKey = false, truncated = false;
 	String input, output;
+	int writes = 0;
 	int connect(const char*, uint16_t) override { return online = !reject; }
 	uint8_t connected() override { return online; }
 	void stop() override { online = false; input.clear(); }
@@ -17,6 +18,7 @@ struct Server : WiFiClient {
 	}
 	size_t write(const uint8_t *data, size_t n) override {
 		assert(online);
+		++writes;
 		output.append((const char*)data, n);
 		if (output.startsWith("GET ")) {
 			assert(output.startsWith("GET /chat HTTP/1.1\r\nHost: board:81\r\n"));
@@ -46,6 +48,10 @@ int main() {
 	Server server;
 	WebSocketClient ws(server);
 	auto connect = [&] { return ws.connect("board", "/chat", 81); };
+	ws.setAuthorizationHeader("Bearer token\r\nExtra: invalid");
+	assert(!connect() && !server.online && !server.writes);
+	ws.setAuthorizationHeader("");
+	assert(!ws.connect("board", "/chat", 65536));
 	server.reject = true;
 	assert(!connect() && !ws.isConnected());
 	server.reject = false;
@@ -59,6 +65,21 @@ int main() {
 	String msg;
 	unsigned long now = millis();
 	assert(!ws.getMessage(msg) && millis() == now);
+	assert(ws.available() == 0);
+	String large(257, 'x');
+	server.writes = 0;
+	ws.send(large);
+	assert(server.writes == 4 && server.output.size() == 265);
+	assert(server.output.substr(0, 4) == "\x81\xfe\x01\x01");
+	for (size_t i = 0; i < large.size(); ++i)
+		assert((server.output[8+i] ^ server.output[4+i%4]) == large[i]);
+	server.output.clear();
+	ws.setMaxMessageSize(257);
+	server.input = "\x81\x7e\x01\x01" + large;
+	assert(ws.available() == 261 && ws.getMessage(msg) && msg == large);
+	server.input = "\x81\x7e\x01\x02";
+	assert(!ws.getMessage(msg) && !server.online && !ws.available() && millis() == now);
+	assert(connect());
 	ws.send("hello");
 	server.expect(0x81, "hello");
 	server.input = "\x89\x02hi\x81\x02ok\x88\x02\x03\xe8";

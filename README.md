@@ -73,10 +73,22 @@ and returns `true` for a complete text or binary message. Check `isConnected()`
 to distinguish idle from disconnected. Call `disconnect()` to send a close frame
 and stop the transport.
 
+`ws.available()` reports buffered transport bytes, including frame headers and
+control frames. It does not guarantee a complete message. To limit RAM use,
+call `ws.setMaxMessageSize(8192)` before connecting. Oversized incoming data
+frames close the connection before payload allocation. Control frames are
+unaffected.
+
 The client supports unfragmented messages up to 65535 bytes, subject to free
 RAM. The HTTP upgrade response and each started frame have a five-second read
 deadline. Failed handshakes and incomplete frames close the socket; you can
 retry with the same client.
+
+## Dependencies
+
+The library uses only components supplied by the Arduino board core. Tested
+with ESP8266 core 3.1.2 and Arduino-ESP32 4.0.0. Node.js and the `ws` package
+are only needed for the optional local echo server.
 
 ## Native regression tests
 

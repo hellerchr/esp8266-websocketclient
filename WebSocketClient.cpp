@@ -48,9 +48,16 @@ static bool containsToken(const String& value, const String& token) {
 	}
 }
 
+static bool singleLine(const String& value) {
+	return value.indexOf('\r') < 0 && value.indexOf('\n') < 0;
+}
+
 bool WebSocketClient::connect(String host, String path, int port) {
 	if (websocketEstablished)
 		disconnect();
+	if (!host.length() || !path.startsWith("/") || port < 1 || port > 65535 ||
+		!singleLine(host) || !singleLine(path) || !singleLine(authorizationHeader))
+		return false;
 	if (!client->connect(host.c_str(), port) || !handshake(host, path, port)) {
 		stop();
 		return false;
@@ -64,6 +71,8 @@ bool WebSocketClient::handshake(const String& host, const String& path, int port
 	for (auto& byte : nonce)
 		byte = randomByte();
 	String key = base64::encode(nonce, sizeof(nonce));
+	if (key.length() != 24)
+		return false;
 	String request = "GET " + path + " HTTP/1.1\r\n"
 		"Host: " + host + ":" + String(port) + "\r\n"
 		"Connection: Upgrade\r\n"
@@ -86,6 +95,8 @@ bool WebSocketClient::handshake(const String& host, const String& path, int port
 	sha1(key, digest);
 #endif
 	String expected = base64::encode(digest, sizeof(digest));
+	if (expected.length() != 28)
+		return false;
 	bool status = false, upgrade = false, websocket = false, accepted = false;
 	unsigned long start = millis();
 	String line;
@@ -130,6 +141,10 @@ bool WebSocketClient::isConnected() {
 	return websocketEstablished && client->connected();
 }
 
+int WebSocketClient::available() {
+	return isConnected() ? client->available() : 0;
+}
+
 void WebSocketClient::stop() {
 	websocketEstablished = false;
 	client->stop();
@@ -165,8 +180,15 @@ bool WebSocketClient::sendFrame(uint8_t opcode, const String& payload) {
 		mask[i] = randomByte();
 	if (client->write(header, n + 4) != n + 4)
 		return false;
-	for (size_t i = 0; i < size; ++i) {
-		if (client->write((uint8_t)(payload[i] ^ mask[i % 4])) != 1)
+	// Batch writes without allocating a second copy of the message on the heap.
+	uint8_t chunk[128];
+	for (size_t offset = 0; offset < size; offset += sizeof(chunk)) {
+		size_t count = size - offset;
+		if (count > sizeof(chunk))
+			count = sizeof(chunk);
+		for (size_t i = 0; i < count; ++i)
+			chunk[i] = payload[offset + i] ^ mask[(offset + i) % 4];
+		if (client->write(chunk, count) != count)
 			return false;
 	}
 	return true;
@@ -184,7 +206,7 @@ int WebSocketClient::timedRead(unsigned long start) {
 }
 
 bool WebSocketClient::getMessage(String& message) {
-	if (!isConnected() || !client->available())
+	if (available() <= 0)
 		return false;
 
 	unsigned long start = millis();
@@ -200,11 +222,16 @@ bool WebSocketClient::getMessage(String& message) {
 	if (length == 126) {
 		int high = timedRead(start);
 		int low = timedRead(start);
-		if (high < 0 || low < 0) {
+		if (high < 0 || low < 0 || (high == 0 && low < 126)) {
 			stop();
 			return false;
 		}
 		length = high * 256 + low;
+	}
+
+	if ((opcode < WS_CLOSE && length > maxMessageSize) || (opcode == WS_CLOSE && length == 1)) {
+		stop();
+		return false;
 	}
 
 	String payload;
