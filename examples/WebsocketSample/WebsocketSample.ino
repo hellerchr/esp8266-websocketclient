@@ -1,30 +1,36 @@
 #include <Arduino.h>
-#include "WebSocketClient.h"
-#include "ESP8266WiFi.h"
+#ifdef ESP32
+#include <WiFi.h>
+#else
+#include <ESP8266WiFi.h>
+#endif
+#include <WebSocketClient.h>
 
-WebSocketClient ws(true);
+// Replace with the LAN address and port of your WebSocket server.
+const char *host = "192.168.1.100";
+const int port = 8080;
+WebSocketClient ws;
 
 void setup() {
 	Serial.begin(115200);
 	WiFi.begin("MyWifi", "secret");
-
-	Serial.print("Connecting");
-	while (WiFi.status() != WL_CONNECTED) {
+	while (WiFi.status() != WL_CONNECTED)
 		delay(500);
-		Serial.print(".");
-	}
 }
 
 void loop() {
 	if (!ws.isConnected()) {
-		ws.connect("echo.websocket.org", "/", 443);
-	} else {
-		ws.send("hello");
-
-		String msg;
-		if (ws.getMessage(msg)) {
-			Serial.println(msg);
+		if (!ws.connect(host, "/", port)) {
+			Serial.println("WebSocket connection failed; check host, path and port");
+			delay(5000);
+			return;
 		}
+		Serial.println("Connected");
+		ws.send("hello");
 	}
-	delay(500);
+
+	String msg;
+	if (ws.getMessage(msg))
+		Serial.println(msg);
+	delay(10);
 }
